@@ -23,6 +23,47 @@ class NavDPTrainer(BaseTrainer):
 
         print(f"[Rank {dist.get_rank() if dist.is_initialized() else 0}] Model device: {self.model_device}")
 
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        enable_timing = getattr(getattr(self.config, 'il', None), 'enable_timing', False)
+        if not enable_timing:
+            return super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
+
+        rank = dist.get_rank() if dist.is_initialized() else 0
+
+        step_start = time.perf_counter()
+        dataloader_time = step_start - getattr(self, '_step_end_time', step_start)
+
+        model.train()
+        inputs = self._prepare_inputs(inputs)
+
+        torch.cuda.synchronize()
+        fwd_start = time.perf_counter()
+        with self.compute_loss_context_manager():
+            loss = self.compute_loss(model, inputs, num_items_in_batch=num_items_in_batch)
+        torch.cuda.synchronize()
+        fwd_time = time.perf_counter() - fwd_start
+
+        torch.cuda.synchronize()
+        bwd_start = time.perf_counter()
+        self.accelerator.backward(loss)
+        torch.cuda.synchronize()
+        bwd_time = time.perf_counter() - bwd_start
+
+        step_time = time.perf_counter() - step_start
+        self._step_end_time = time.perf_counter()
+
+        if enable_timing and self.state.global_step % 10 == 0:
+            print(
+                f"[Speed] step={self.state.global_step}"
+                f" | rank={rank}"
+                f" | dataloader={dataloader_time*1e3:.1f}ms"
+                f" | forward={fwd_time*1e3:.1f}ms"
+                f" | backward={bwd_time*1e3:.1f}ms"
+                f" | total={step_time*1e3:.1f}ms"
+            )
+
+        return loss.detach() / self.args.gradient_accumulation_steps
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         # get model device
         model_device = next(model.parameters()).device
@@ -36,22 +77,19 @@ class NavDPTrainer(BaseTrainer):
             else:
                 inputs_on_device[key] = value
 
-        import os
-
-        import psutil
-
-        current_pid = os.getpid()
-        process = psutil.Process(current_pid)
-        parent = process.parent()
-
-        if parent:
-            children = parent.children()
-            if len(children) == 8:
-                print("There are 8 training processes running")
-            else:
-                print(f"There are {len(children)} training processes running")
-        else:
-            print("Cannot determine parent process")
+        # import os
+        # import psutil
+        # current_pid = os.getpid()
+        # process = psutil.Process(current_pid)
+        # parent = process.parent()
+        # if parent:
+        #     children = parent.children()
+        #     if len(children) == 8:
+        #         print("There are 8 training processes running")
+        #     else:
+        #         print(f"There are {len(children)} training processes running")
+        # else:
+        #     print("Cannot determine parent process")
 
         # Ensure all inputs are on the model device
         inputs_on_device = {
@@ -65,7 +103,8 @@ class NavDPTrainer(BaseTrainer):
             "batch_label_critic": inputs["batch_label_critic"].to(model_device),
             "batch_augment_critic": inputs["batch_augment_critic"].to(model_device),
         }
-        torch.cuda.synchronize(model_device)
+        if not (dist.is_initialized() and dist.get_world_size() > 1):
+            torch.cuda.synchronize(model_device)
 
         # unpack input data and move to device
         # batch_pg = inputs["batch_pg"]
@@ -77,7 +116,7 @@ class NavDPTrainer(BaseTrainer):
         batch_label_critic = inputs["batch_label_critic"]
         batch_augment_critic = inputs["batch_augment_critic"]
 
-        pred_ng, pred_mg, critic_pred, augment_pred, noise, aux_pred = model(
+        pred_ng, pred_mg, critic_pred, augment_pred, ng_noise, mg_noise, imagegoal_aux_pred, pixelgoal_aux_pred = model(
             inputs_on_device["batch_pg"],
             inputs_on_device["batch_ig"],
             inputs_on_device["batch_tg"],
@@ -87,11 +126,11 @@ class NavDPTrainer(BaseTrainer):
             inputs_on_device["batch_augments"],
         )
 
-        ng_action_loss = (pred_ng - noise[0]).square().mean()
-        mg_action_loss = (pred_mg - noise[1]).square().mean()
+        ng_action_loss = (pred_ng - ng_noise).square().mean()
+        mg_action_loss = (pred_mg - mg_noise).square().mean()
         aux_loss = (
-            0.5 * (inputs_on_device["batch_pg"] - aux_pred[0]).square().mean()
-            + 0.5 * (inputs_on_device["batch_pg"] - aux_pred[1]).square().mean()
+            0.5 * (inputs_on_device["batch_pg"] - imagegoal_aux_pred).square().mean()
+            + 0.5 * (inputs_on_device["batch_pg"] - pixelgoal_aux_pred).square().mean()
         )
         action_loss = 0.5 * mg_action_loss + 0.5 * ng_action_loss
         critic_loss = (critic_pred - batch_label_critic).square().mean() + (
@@ -104,7 +143,7 @@ class NavDPTrainer(BaseTrainer):
             'pred_mg': pred_mg,
             'critic_pred': critic_pred,
             'augment_pred': augment_pred,
-            'noise': noise,
+            'noise': [ng_noise, mg_noise],
             'loss': loss,
             'ng_action_loss': ng_action_loss,
             'mg_action_loss': mg_action_loss,
@@ -181,6 +220,8 @@ class NavDPTrainer(BaseTrainer):
             pin_memory=True,
             drop_last=True,
             collate_fn=self.data_collator,
+            prefetch_factor=2 if self.config.il.num_workers > 0 else None,
+            persistent_workers=self.config.il.num_workers > 0,
         )
         # print(loader)
         return loader

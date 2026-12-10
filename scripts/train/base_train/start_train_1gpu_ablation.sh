@@ -1,0 +1,170 @@
+#!/bin/bash
+# ============================================================
+#  Ablation training script — flexible grid search
+#  Usage:  bash start_train_ablation.sh
+#
+#  Set each parameter as a _LIST array:
+#    several values -> grid sweep  e.g. NUM_WORKERS_LIST=(4 8 16)
+#    one value      -> fixed       e.g. BATCH_SIZE_LIST=(32)
+#    empty array    -> use base config  e.g. BF16_LIST=()
+#
+#  Runs every combination (cartesian product) in turn and summarizes the results.
+# ============================================================
+
+# ---- ARGS --------------------------------------------------
+TIMING_FLAG=""
+for arg in "$@"; do
+    [[ "$arg" == "--time" ]] && TIMING_FLAG="--enable-timing"
+done
+
+# ---- BASE CONFIG -------------------------------------------
+MODEL=navdp_1gpu          # base config: navdp_1gpu or navdp_1node
+SESSION_TAG=ablation_$(date +%Y%m%d_%H%M%S)
+
+# ---- GPU ---------------------------------------------------
+export CUDA_VISIBLE_DEVICES=0
+NUM_GPUS=1
+BASE_PORT=29500   # each run uses BASE_PORT + RUN_INDEX to avoid port conflicts
+
+# ---- ENV ---------------------------------------------------
+export TORCH_SHOW_CPP_STACKTRACES=1
+export TORCH_CPP_LOG_LEVEL=INFO
+export NCCL_DEBUG=INFO
+export PYTHONUNBUFFERED=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+
+# ---- GRID: values to sweep ---------------------------------
+# several values -> sweep, one value -> fixed, empty array () -> base config
+SCENE_SCALE_LIST=(0.005)    # e.g. (0.01 0.1 1.0)
+NUM_WORKERS_LIST=(4)        # e.g. (2 4 8 16)
+PREFETCH_FACTOR_LIST=(1)      # e.g. (1 2 4)
+BATCH_SIZE_LIST=(32)          # e.g. (16 32 64)
+PERSISTENT_WORKERS_LIST=(True) # e.g. (True False)
+PRELOAD_LIST=(False)          # e.g. (True False)
+BF16_LIST=(False)             # e.g. (True False)
+TF32_LIST=(False)             # e.g. (True False)
+USE_SCIPY_KDTREE_LIST=(True)  # e.g. (True False)
+USE_NPY_OBSTACLE_LIST=(True False)  # e.g. (True False)
+USE_NPZ_PARQUET_LIST=(True False)  # e.g. (True False)
+USE_KDTREE_CACHE_LIST=(True False)  # e.g. (True False)
+USE_PARQUET_CACHE_LIST=(False)  # e.g. (True False)
+
+
+# ---- GENERATE COMBINATIONS via Python ----------------------
+# Python computes the cartesian product and prints one "NAME_SUFFIX|--flag val ..." line per run
+mapfile -t COMBOS < <(python3 - <<PYEOF
+import itertools
+
+SKIP = '__skip__'
+
+def to_list(s):
+    s = s.strip()
+    return s.split() if s else [SKIP]
+
+# (parameter name, short tag, CLI flag, value list)
+params = [
+    ('num_workers',        'nw',   '--num-workers',        to_list('${NUM_WORKERS_LIST[*]}')),
+    ('prefetch_factor',    'pf',   '--prefetch-factor',    to_list('${PREFETCH_FACTOR_LIST[*]}')),
+    ('batch_size',         'bs',   '--batch-size',         to_list('${BATCH_SIZE_LIST[*]}')),
+    ('scene_scale',        'ss',   '--scene-scale',        to_list('${SCENE_SCALE_LIST[*]}')),
+    ('persistent_workers', 'pw',   '--persistent-workers', to_list('${PERSISTENT_WORKERS_LIST[*]}')),
+    ('preload',            'pl',   '--preload',            to_list('${PRELOAD_LIST[*]}')),
+    ('bf16',               'bf16', '--bf16',               to_list('${BF16_LIST[*]}')),
+    ('tf32',               'tf32', '--tf32',               to_list('${TF32_LIST[*]}')),
+    ('use_scipy_kdtree',   'kdt',  '--use-scipy-kdtree',   to_list('${USE_SCIPY_KDTREE_LIST[*]}')),
+    ('use_npy_obstacle',   'npy',  '--use-npy-obstacle',   to_list('${USE_NPY_OBSTACLE_LIST[*]}')),
+    ('use_npz_parquet',    'npzp', '--use-npz-parquet',    to_list('${USE_NPZ_PARQUET_LIST[*]}')),
+    ('use_kdtree_cache',   'kdc',  '--use-kdtree-cache',   to_list('${USE_KDTREE_CACHE_LIST[*]}')),
+    ('use_parquet_cache',  'pqc',  '--use-parquet-cache',  to_list('${USE_PARQUET_CACHE_LIST[*]}')),
+]
+
+lists = [p[3] for p in params]
+
+for combo in itertools.product(*lists):
+    name_parts, arg_parts = [], []
+    for (name, short, flag, _), val in zip(params, combo):
+        if val != SKIP:
+            name_parts.append(f'{short}{val}')
+            arg_parts.append(f'{flag} {val}')
+    name_suffix = '__'.join(name_parts)
+    extra_args  = ' '.join(arg_parts)
+    print(f'{name_suffix}|{extra_args}')
+PYEOF
+)
+
+
+# ---- GRID LOOP ---------------------------------------------
+LOG_DIR="logs/ablation/${SESSION_TAG}"
+mkdir -p "$LOG_DIR"
+
+RESULTS=()
+RUN_INDEX=0
+TOTAL_RUNS=${#COMBOS[@]}
+
+for COMBO in "${COMBOS[@]}"; do
+    RUN_INDEX=$((RUN_INDEX + 1))
+
+    NAME_SUFFIX="${COMBO%%|*}"
+    EXTRA_ARGS="${COMBO#*|}"
+    NAME="${SESSION_TAG}__${NAME_SUFFIX}"
+
+    echo ""
+    echo "============================================================"
+    echo "  Run $RUN_INDEX / $TOTAL_RUNS"
+    echo "  Name       : $NAME"
+    echo "  Extra args : $EXTRA_ARGS"
+    echo "  Start time : $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "============================================================"
+
+    LOGFILE="$LOG_DIR/${NAME}.log"
+    LAUNCH_START=$(date +%s)
+    PORT=$((BASE_PORT + RUN_INDEX))
+
+    torchrun \
+        --nproc_per_node=$NUM_GPUS \
+        --nnodes=1 \
+        --node_rank=0 \
+        --master_addr=localhost \
+        --master_port=$PORT \
+        scripts/train/base_train/train_ablation.py \
+        --name "$NAME" \
+        --model-name "$MODEL" \
+        $TIMING_FLAG \
+        $EXTRA_ARGS 2>&1 | tee "$LOGFILE"
+    EXIT_CODE=${PIPESTATUS[0]}
+
+    LAUNCH_END=$(date +%s)
+    TOTAL=$((LAUNCH_END - LAUNCH_START))
+    WALL=$(printf '%02d:%02d:%02d' $((TOTAL/3600)) $((TOTAL%3600/60)) $((TOTAL%60)))
+
+    SPEED_LAST=$(grep '\[Speed\] step=' "$LOGFILE" | tail -1)
+    SPEED_10=$(grep '\[Speed\] step=' "$LOGFILE" | tail -10)
+    echo "${SPEED_10:-n/a}" > "$LOG_DIR/${NAME}_speed.log"
+
+    echo "------------------------------------------------------------"
+    echo "  Wall time    : ${TOTAL}s  ($WALL)"
+    echo "  Exit code    : $EXIT_CODE"
+    echo "  Speed (last 10 steps):"
+    echo "${SPEED_10:-    n/a}"
+    echo "  Log          : $LOGFILE"
+    echo "------------------------------------------------------------"
+
+    RESULTS+=("$NAME  exit=$EXIT_CODE  wall=${WALL}  ${SPEED_LAST:-speed=n/a}")
+done
+
+# ---- SUMMARY -----------------------------------------------
+echo ""
+echo "============================================================"
+echo "  GRID SEARCH SUMMARY  ($SESSION_TAG)"
+echo "============================================================"
+for R in "${RESULTS[@]}"; do
+  echo "  $R"
+done
+echo "============================================================"
+
+# Return non-zero if any run failed
+for R in "${RESULTS[@]}"; do
+  [[ "$R" == *"exit=0"* ]] || exit 1
+done
+exit 0

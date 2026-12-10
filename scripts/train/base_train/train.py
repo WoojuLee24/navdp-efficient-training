@@ -19,22 +19,27 @@ from internnav.dataset.rdp_lerobot_dataset import RDP_LerobotDataset, rdp_collat
 from internnav.model import get_config, get_policy
 from internnav.model.utils.logger import MyLogger
 from internnav.model.utils.utils import load_dataset
-from internnav.trainer import CMATrainer, NavDPTrainer, RDPTrainer
+from internnav.trainer import CMATrainer, NavDPTrainer, RDPTrainer, ValidationCallback
 from scripts.train.base_train.configs import (
     cma_exp_cfg,
     cma_plus_exp_cfg,
     navdp_exp_cfg,
+    navdp_1gpu_exp_cfg,
+    navdp_1node_exp_cfg,
+    navdp_h200_1gpu_exp_cfg,
     rdp_exp_cfg,
     seq2seq_exp_cfg,
     seq2seq_plus_exp_cfg,
 )
 
 
+
 class TrainCfg(BaseModel):
     """Training configuration class"""
 
     name: str = 'cma_train'  # Experiment name
-    model_name: str = 'cma'  # Model name, options: 'cma', 'cma_plus', 'seq2seq', 'seq2seq_plus', 'rdp', 'navdp'
+    model_name: str = 'cma'  # Model name, options: 'cma', 'cma_plus', 'seq2seq', 'seq2seq_plus', 'rdp', 'navdp', 'navdp_1gpu', 'navdp_1node'
+    debug: bool = False  # Debug mode: sets num_workers=0 for single-process DataLoader
 
 
 class CheckpointFormatCallback(TrainerCallback):
@@ -72,7 +77,7 @@ def _make_dir(config):
         os.makedirs(config.log_dir, exist_ok=True)
 
 
-def main(config, model_class, model_config_class):
+def main(config, model_class, model_config_class, debug=False):
     try:
         """Main training function."""
         _make_dir(config)
@@ -127,6 +132,9 @@ def main(config, model_class, model_config_class):
         model = model_class.from_pretrained(pretrained_model_name_or_path=config.il.ckpt_to_load, config=model_cfg)
         if config.model_name == "navdp":
             model.to(device)
+            for name, param in model.named_parameters():
+                if 'mask_token' in name:
+                    param.requires_grad = False
             # Check that all parameters and buffers are on the correct device
             for name, param in model.named_parameters():
                 if param.device != device:
@@ -176,6 +184,7 @@ def main(config, model_class, model_config_class):
                 preload=config.il.preload,
                 random_digit=config.il.random_digit,
                 prior_sample=config.il.prior_sample,
+                use_scipy_kdtree=getattr(config.il, 'use_scipy_kdtree', False),
             )
         else:
             if '3dgs' in config.il.lmdb_features_dir or '3dgs' in config.il.lmdb_features_dir:
@@ -218,6 +227,67 @@ def main(config, model_class, model_config_class):
             train_dataset = train_dataset_data
             collate_fn = navdp_collate_fn
 
+        # -------- optional validation dataset --------
+        val_dataset = None
+        val_ratio = getattr(config.il, 'val_ratio', None)
+        if val_ratio and val_ratio > 0:
+            if config.model_name == 'navdp':
+                # Re-create dataset with val split (uses cached preload JSON)
+                val_dataset = NavDP_Base_Datset(
+                    config.il.root_dir,
+                    config.il.dataset_navdp,
+                    config.il.memory_size,
+                    config.il.predict_size,
+                    config.il.batch_size,
+                    config.il.image_size,
+                    config.il.scene_scale,
+                    pixel_channel=config.il.pixel_channel,
+                    preload=True,  # use cached JSON (built by train_dataset_data above)
+                    random_digit=config.il.random_digit,
+                    prior_sample=config.il.prior_sample,
+                    is_train=False,
+                    val_ratio=val_ratio,
+                    use_scipy_kdtree=getattr(config.il, 'use_scipy_kdtree', False),
+                )
+                # Also rebuild train_dataset with val excluded
+                train_dataset = NavDP_Base_Datset(
+                    config.il.root_dir,
+                    config.il.dataset_navdp,
+                    config.il.memory_size,
+                    config.il.predict_size,
+                    config.il.batch_size,
+                    config.il.image_size,
+                    config.il.scene_scale,
+                    pixel_channel=config.il.pixel_channel,
+                    preload=True,
+                    random_digit=config.il.random_digit,
+                    prior_sample=config.il.prior_sample,
+                    is_train=True,
+                    val_ratio=val_ratio,
+                    use_scipy_kdtree=getattr(config.il, 'use_scipy_kdtree', False),
+                )
+            elif config.model_name in ['cma', 'seq2seq']:
+                # Split lmdb_keys: last val_ratio fraction → val
+                import copy
+                all_keys = list(train_dataset.lmdb_keys)
+                n_val = max(1, int(len(all_keys) * val_ratio))
+                val_dataset = copy.copy(train_dataset)
+                val_dataset.lmdb_keys = all_keys[-n_val:]
+                val_dataset.length = n_val
+                train_dataset.lmdb_keys = all_keys[:-n_val]
+                train_dataset.length = len(train_dataset.lmdb_keys)
+            elif config.model_name == 'rdp':
+                import copy
+                all_keys = list(train_dataset.lmdb_keys)
+                n_val = max(1, int(len(all_keys) * val_ratio))
+                val_dataset = copy.copy(train_dataset)
+                val_dataset.lmdb_keys = all_keys[-n_val:]
+                val_dataset.length = n_val
+                train_dataset.lmdb_keys = all_keys[:-n_val]
+                train_dataset.length = len(train_dataset.lmdb_keys)
+            if val_dataset is not None:
+                print(f'[Val] val_dataset size: {len(val_dataset)}')
+
         # ------------ training args ------------
         training_args = TrainingArguments(
             output_dir=config.output_dir,
@@ -246,7 +316,7 @@ def main(config, model_class, model_config_class):
             ddp_bucket_cap_mb=100,
             torch_compile_mode=None,
             dataloader_drop_last=True,
-            disable_tqdm=True,
+            disable_tqdm=False,
             log_level="info",
         )
 
@@ -259,6 +329,24 @@ def main(config, model_class, model_config_class):
         run_name = config.name
         ckpt_format_callback = CheckpointFormatCallback(run_name=run_name, exp_cfg_dir=config.log_dir)
         trainer.add_callback(ckpt_format_callback)
+
+        # Add validation callback if val_dataset was built
+        if val_dataset is not None:
+            val_interval = getattr(config.il, 'val_interval_steps', None)
+            val_cb = ValidationCallback(
+                trainer=trainer,
+                val_dataset=val_dataset,
+                collate_fn=collate_fn,
+                val_interval_steps=val_interval,
+                num_workers=0,
+                debug=debug,
+                log_dir=config.log_dir,
+            )
+            trainer.add_callback(val_cb)
+            if val_interval:
+                print(f'[Val] ValidationCallback registered (every {val_interval} steps)')
+            else:
+                print('[Val] ValidationCallback registered (every epoch)')
 
         trainer.train()
         if train_logger:
@@ -298,6 +386,9 @@ if __name__ == '__main__':
         'cma_plus': [cma_plus_exp_cfg, "CMA_Policy"],
         'rdp': [rdp_exp_cfg, "RDP_Policy"],
         'navdp': [navdp_exp_cfg, "NavDP_Policy"],
+        'navdp_1gpu': [navdp_1gpu_exp_cfg, "NavDP_Policy"],
+        'navdp_1node': [navdp_1node_exp_cfg, "NavDP_Policy"],
+        'navdp_h200_1gpu': [navdp_h200_1gpu_exp_cfg, "NavDP_Policy"],
     }
 
     if config.model_name not in supported_cfg:
@@ -310,6 +401,9 @@ if __name__ == '__main__':
     exp_cfg.num_gpus = len(exp_cfg.torch_gpu_ids)
     exp_cfg.world_size = exp_cfg.num_gpus
 
+    if config.debug:
+        exp_cfg.il.num_workers = 0
+
     available_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 1
 
     # Validate GPU configuration
@@ -319,4 +413,4 @@ if __name__ == '__main__':
     assert exp_cfg.num_gpus > 0, 'Number of GPUs must be greater than 0'
     print(f'Using {exp_cfg.num_gpus} GPUs')
 
-    main(exp_cfg, model_class, model_config_class)
+    main(exp_cfg, model_class, model_config_class, debug=config.debug)
